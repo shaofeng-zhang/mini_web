@@ -74,6 +74,20 @@ win-web-fileserver/
 | `-read-only` | `false` | 只读模式（关闭上传/建目录/删除） |
 | `-allow-delete` | `false` | 开启网页端删除文件/空文件夹按钮 |
 | `-auth` | 空 | 可选 HTTP Basic 认证，格式 `用户名:密码` |
+| `-no-tray` | `false` | 禁用系统托盘图标（纯命令行模式运行） |
+| `-autostart` | 空 | 管理开机自启动：`on` 开启 / `off` 关闭 / `status` 查看状态 |
+| `-log-file` | 无黑框时 `<软件目录>\server.log` | 指定日志文件路径 |
+
+## 系统托盘、无黑框运行与开机自启动
+
+- **无黑框后台运行**：`build.bat` 默认使用 `-ldflags="-s -w -H=windowsgui"` 编译，双击 `win-web-fileserver.exe` 或 `start.bat` 即可无黑框在后台运行，日志自动写入同目录 `server.log`。
+- **系统托盘图标**：使用 `appicon.ico`（同时通过 `gen_syso.go` 打包为 `.exe` 可执行文件图标资源）。双击托盘图标可直接打开网页界面；右键菜单支持：
+  - 打开网页管理界面
+  - 打开共享目录
+  - 复制本机访问地址
+  - **开机自启动**（勾选开关，写入当前用户注册表 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`，无需管理员权限）
+  - 退出服务器（优雅关闭 HTTP 服务并移除托盘图标）
+- **命令行开关自启动**：也可直接执行 `.\win-web-fileserver.exe -autostart on`（或 `off` / `status`）。
 
 ## 局域网访问与 Windows 防火墙
 

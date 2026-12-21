@@ -19,6 +19,23 @@ import (
 //go:embed web/index.html
 var webFS embed.FS
 
+//go:embed appicon.ico
+var appIconData []byte
+
+func localAccessURL(listenAddr string) string {
+	host, port, err := net.SplitHostPort(listenAddr)
+	if err != nil {
+		return "http://" + listenAddr
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		return "http://127.0.0.1:" + port
+	}
+	if strings.Contains(host, ":") {
+		return fmt.Sprintf("http://[%s]:%s", host, port)
+	}
+	return fmt.Sprintf("http://%s:%s", host, port)
+}
+
 func resolveAppBaseDir() string {
 	if exePath, err := os.Executable(); err == nil {
 		exeDir := filepath.Clean(filepath.Dir(exePath))
@@ -95,7 +112,45 @@ func main() {
 	readOnlyFlag := flag.Bool("read-only", false, "只读模式（仅允许浏览与断点续传下载）")
 	allowDeleteFlag := flag.Bool("allow-delete", false, "允许通过网页删除文件或空文件夹")
 	authFlag := flag.String("auth", "", "可选 HTTP Basic 认证 (格式: 用户名:密码)")
+	noTrayFlag := flag.Bool("no-tray", false, "禁用系统托盘图标（纯命令行运行）")
+	autoStartFlag := flag.String("autostart", "", "管理 Windows 开机自启动：on / off / status")
+	logFileFlag := flag.String("log-file", "", "日志文件路径（无黑框后台运行时默认写入 <软件目录>/server.log）")
 	flag.Parse()
+
+	if *autoStartFlag != "" {
+		switch strings.ToLower(strings.TrimSpace(*autoStartFlag)) {
+		case "on", "enable", "true", "1":
+			if err := setAutoStartEnabled(true); err != nil {
+				log.Fatalf("开启开机自启动失败: %v", err)
+			}
+			log.Println("已开启开机自启动")
+		case "off", "disable", "false", "0":
+			if err := setAutoStartEnabled(false); err != nil {
+				log.Fatalf("关闭开机自启动失败: %v", err)
+			}
+			log.Println("已关闭开机自启动")
+		case "status":
+			if isAutoStartEnabled() {
+				fmt.Println("开机自启动状态: 已开启")
+			} else {
+				fmt.Println("开机自启动状态: 未开启")
+			}
+		default:
+			log.Fatalf("无效的 -autostart 参数: %s（可选: on / off / status）", *autoStartFlag)
+		}
+		return
+	}
+
+	logPath := strings.TrimSpace(*logFileFlag)
+	if logPath == "" && !isConsoleAttached() {
+		logPath = filepath.Join(baseDir, "server.log")
+	}
+	if logPath != "" {
+		if lf, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644); err == nil {
+			defer lf.Close()
+			log.SetOutput(lf)
+		}
+	}
 
 	dirExplicit := false
 	flag.Visit(func(f *flag.Flag) {
@@ -229,6 +284,16 @@ func main() {
 	}
 	printAccessURLs(*addrFlag)
 	log.Printf("按 Ctrl+C 可安全退出服务器")
+
+	if !*noTrayFlag {
+		closeTray, trayErr := runSystemTray(localAccessURL(*addrFlag), rootAbs, appIconData, stop)
+		if trayErr != nil {
+			log.Printf("启动系统托盘失败（服务将继续后台运行）: %v", trayErr)
+		} else {
+			defer closeTray()
+			log.Printf("已启动系统托盘图标")
+		}
+	}
 
 	errCh := make(chan error, 1)
 	go func() {
