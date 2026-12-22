@@ -4,7 +4,7 @@
 
 ## 默认运行配置
 
-直接双击 `win-web-fileserver.exe` 或 `start.bat` 即可启动，默认目录按**可执行文件所在目录**解析（若使用 `go run .` 调试则自动回退为当前工作目录），缺失时自动创建：
+直接双击 `mini_web.exe.exe` 或 `start.bat` 即可启动，默认目录按**可执行文件所在目录**解析（若使用 `go run .` 调试则自动回退为当前工作目录），缺失时自动创建：
 
 - **数据目录**：`<软件目录>\www`
 - **断点临时目录**：`<软件目录>\uploads_tmp`（与 `www` 同盘同级，完成上传后直接原子移动合并；网页列表天然不包含临时目录）
@@ -28,7 +28,7 @@
 ## 目录结构
 
 ```text
-win-web-fileserver/
+mini_web.exe/
 ├── go.mod                 # 模块定义（Go 1.21+，零第三方依赖）
 ├── main.go                # 启动入口、默认路径解析、局域网 IP 打印、优雅退出
 ├── filetime_windows.go    # Windows 创建时间读取
