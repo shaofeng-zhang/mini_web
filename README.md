@@ -59,7 +59,7 @@
 ## 目录结构
 
 ```text
-win-web-fileserver/
+mini_web/
 ├── go.mod                  # 模块定义（Go 1.21+，零第三方依赖）
 ├── main.go                 # 启动入口、配置合并、实时日志分发、HTTP 服务与优雅退出
 ├── config.go               # config.json 持久化读写（原子替换）
