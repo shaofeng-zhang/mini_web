@@ -18,13 +18,16 @@ const (
 	rtManifest  = 24
 	langNeutral = 0x0000
 
+	machineAMD64     = 0x8664
+	machineARM64     = 0xAA64
 	relAMD64Addr32NB = 0x0003
+	relARM64Addr32NB = 0x0002
 )
 
-const appManifestXML = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+const appManifestTemplate = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="1.0.0.0" processorArchitecture="amd64" name="WinWebFileServer" type="win32"/>
-  <description>Win Web File Server</description>
+  <assemblyIdentity version="1.0.0.0" processorArchitecture="%s" name="mini_web" type="win32"/>
+  <description>mini_web File Server</description>
   <dependency>
     <dependentAssembly>
       <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>
@@ -122,11 +125,22 @@ func align4(n uint32) uint32 {
 func main() {
 	inPath := "appicon.ico"
 	outPath := "rsrc_windows_amd64.syso"
+	arch := "amd64"
 	if len(os.Args) >= 2 {
 		inPath = os.Args[1]
 	}
 	if len(os.Args) >= 3 {
 		outPath = os.Args[2]
+	}
+	if len(os.Args) >= 4 {
+		arch = os.Args[3]
+	}
+	var machine uint16 = machineAMD64
+	var relType uint16 = relAMD64Addr32NB
+	if arch == "arm64" || arch == "aarch64" {
+		arch = "arm64"
+		machine = machineARM64
+		relType = relARM64Addr32NB
 	}
 
 	raw, err := os.ReadFile(inPath)
@@ -178,7 +192,7 @@ func main() {
 		_ = binary.Write(&grpBuf, binary.LittleEndian, uint16(i+1))
 	}
 	grpData := grpBuf.Bytes()
-	manifestData := []byte(appManifestXML)
+	manifestData := []byte(fmt.Sprintf(appManifestTemplate, arch))
 
 	// Layout .rsrc section:
 	// [root dir: 16 + 3*8 = 40] (RT_ICON=3, RT_GROUP_ICON=14, RT_MANIFEST=24)
@@ -262,7 +276,7 @@ func main() {
 		relocs = append(relocs, coffReloc{
 			VirtualAddress:   uint32(rsrc.Len()),
 			SymbolTableIndex: 0,
-			Type:             relAMD64Addr32NB,
+			Type:             relType,
 		})
 		_ = binary.Write(&rsrc, binary.LittleEndian, resDataEntry{
 			OffsetToData: curBlob,
@@ -274,7 +288,7 @@ func main() {
 	relocs = append(relocs, coffReloc{
 		VirtualAddress:   uint32(rsrc.Len()),
 		SymbolTableIndex: 0,
-		Type:             relAMD64Addr32NB,
+		Type:             relType,
 	})
 	_ = binary.Write(&rsrc, binary.LittleEndian, resDataEntry{
 		OffsetToData: grpOffset,
@@ -286,7 +300,7 @@ func main() {
 	relocs = append(relocs, coffReloc{
 		VirtualAddress:   uint32(rsrc.Len()),
 		SymbolTableIndex: 0,
-		Type:             relAMD64Addr32NB,
+		Type:             relType,
 	})
 	_ = binary.Write(&rsrc, binary.LittleEndian, resDataEntry{
 		OffsetToData: manifestOffset,
@@ -316,7 +330,7 @@ func main() {
 
 	var out bytes.Buffer
 	_ = binary.Write(&out, binary.LittleEndian, coffHeader{
-		Machine:              0x8664, // IMAGE_FILE_MACHINE_AMD64
+		Machine:              machine,
 		NumberOfSections:     1,
 		PointerToSymbolTable: symPtr,
 		NumberOfSymbols:      1,
