@@ -204,4 +204,4 @@ sudo firewall-cmd --reload
 
 ## 开源协议
 
-本项目基于 [MIT License](LICENSE) 开源，版权归 `shaofeng-zhang` 所有。
+本项目基于 [MIT License](LICENSE) 开源，版权归 `Mr.Zhang` 所有。
