@@ -1,6 +1,6 @@
 # Windows 11 Go Web 文件服务器
 
-纯 Go 标准库编写（**零外部依赖**），前端页面通过 `go:embed` 内嵌，编译后仅生成一个独立的 `win-web-fileserver.exe`。
+纯 Go 标准库编写（**零外部依赖**），前端页面通过 `go:embed` 内嵌，编译后仅生成一个独立的 `mini_web.exe`。
 
 ## 默认运行配置
 
