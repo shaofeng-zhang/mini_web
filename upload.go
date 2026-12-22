@@ -52,6 +52,7 @@ type uploadLock struct {
 }
 
 type UploadManager struct {
+	rootMu           sync.RWMutex
 	rootAbs          string
 	tempAbs          string
 	defaultChunkSize int64
@@ -71,6 +72,18 @@ func NewUploadManager(rootAbs, tempAbs string, defaultChunkSize int64, ttl time.
 		readOnly:         readOnly,
 		locks:            make(map[string]*uploadLock),
 	}
+}
+
+func (m *UploadManager) getRootAbs() string {
+	m.rootMu.RLock()
+	defer m.rootMu.RUnlock()
+	return m.rootAbs
+}
+
+func (m *UploadManager) setRootAbs(newRoot string) {
+	m.rootMu.Lock()
+	m.rootAbs = newRoot
+	m.rootMu.Unlock()
 }
 
 func (m *UploadManager) acquireLock(id string) func() {
@@ -355,7 +368,7 @@ func (m *UploadManager) handleInit(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "文件大小无效")
 		return
 	}
-	dirAbs, dirRel, err := resolveSafePath(m.rootAbs, req.Dir, true)
+	dirAbs, dirRel, err := resolveSafePath(m.getRootAbs(), req.Dir, true)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -653,7 +666,7 @@ func (m *UploadManager) handleComplete(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	dirAbs, dirRel, err := resolveSafePath(m.rootAbs, meta.Dir, true)
+	dirAbs, dirRel, err := resolveSafePath(m.getRootAbs(), meta.Dir, true)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return

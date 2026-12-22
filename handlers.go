@@ -11,16 +11,160 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 )
 
 type Server struct {
+	mu          sync.RWMutex
 	rootAbs     string
+	homepage    string
+	indexHTML   []byte
 	tempAbs     string
 	chunkSize   int64
 	readOnly    bool
 	allowDelete bool
 	basicAuth   string
 	uploads     *UploadManager
+}
+
+func (s *Server) GetRootAbs() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.rootAbs
+}
+
+func (s *Server) SetRootAbs(newRoot string) error {
+	abs, err := filepath.Abs(strings.TrimSpace(newRoot))
+	if err != nil {
+		return fmt.Errorf("解析数据目录失败: %w", err)
+	}
+	abs = filepath.Clean(abs)
+	info, err := os.Stat(abs)
+	if err != nil {
+		return fmt.Errorf("数据目录不存在或无法访问: %w", err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("所选路径不是有效目录: %s", abs)
+	}
+	if isWithinRoot(s.tempAbs, abs) {
+		return fmt.Errorf("数据目录不能与断点临时目录 (%s) 相同或位于其内部", s.tempAbs)
+	}
+
+	s.mu.Lock()
+	s.rootAbs = abs
+	s.mu.Unlock()
+	if s.uploads != nil {
+		s.uploads.setRootAbs(abs)
+	}
+	return nil
+}
+
+func (s *Server) GetHomepage() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.homepage
+}
+
+func (s *Server) SetHomepage(hp string) error {
+	hp = strings.TrimSpace(hp)
+	if hp == "" {
+		s.mu.Lock()
+		s.homepage = ""
+		s.mu.Unlock()
+		return nil
+	}
+	lower := strings.ToLower(hp)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+		if _, err := url.ParseRequestURI(hp); err != nil {
+			return fmt.Errorf("主页 URL 格式无效: %w", err)
+		}
+		s.mu.Lock()
+		s.homepage = hp
+		s.mu.Unlock()
+		return nil
+	}
+
+	abs, err := filepath.Abs(hp)
+	if err != nil {
+		return fmt.Errorf("解析主页文件路径失败: %w", err)
+	}
+	abs = filepath.Clean(abs)
+	info, err := os.Stat(abs)
+	if err != nil {
+		return fmt.Errorf("主页文件不存在或无法访问: %w", err)
+	}
+	if info.IsDir() {
+		// If a folder was somehow passed, try index.html inside it.
+		cand := filepath.Join(abs, "index.html")
+		if cInfo, cErr := os.Stat(cand); cErr == nil && !cInfo.IsDir() {
+			abs = cand
+		} else {
+			return fmt.Errorf("请选择具体的网页文件（如 index.html），而不是文件夹")
+		}
+	}
+
+	s.mu.Lock()
+	s.homepage = abs
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *Server) serveBuiltinIndex(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	_, _ = w.Write(s.indexHTML)
+}
+
+func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/files" || r.URL.Path == "/files/" {
+		s.serveBuiltinIndex(w)
+		return
+	}
+
+	hp := s.GetHomepage()
+	if hp == "" {
+		if r.URL.Path != "/" {
+			http.NotFound(w, r)
+			return
+		}
+		s.serveBuiltinIndex(w)
+		return
+	}
+
+	lower := strings.ToLower(hp)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+		if r.URL.Path == "/" {
+			http.Redirect(w, r, hp, http.StatusFound)
+			return
+		}
+		http.NotFound(w, r)
+		return
+	}
+
+	if r.URL.Path == "/" {
+		if info, err := os.Stat(hp); err == nil && !info.IsDir() {
+			w.Header().Set("Cache-Control", "no-cache")
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			http.ServeFile(w, r, hp)
+			return
+		}
+		// Fallback to built-in file manager if custom homepage file was removed.
+		s.serveBuiltinIndex(w)
+		return
+	}
+
+	// Serve relative static assets (CSS/JS/images) alongside custom homepage file.
+	hpDir := filepath.Dir(hp)
+	rel := strings.TrimPrefix(r.URL.Path, "/")
+	if assetPath, _, err := resolveSafePath(hpDir, rel, true); err == nil {
+		if info, statErr := os.Stat(assetPath); statErr == nil && !info.IsDir() {
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			http.ServeFile(w, r, assetPath)
+			return
+		}
+	}
+	http.NotFound(w, r)
 }
 
 type Breadcrumb struct {
@@ -115,8 +259,9 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusMethodNotAllowed, "仅支持 GET 请求")
 		return
 	}
+	rootAbs := s.GetRootAbs()
 	dirParam := r.URL.Query().Get("dir")
-	fullPath, relSlash, err := resolveSafePath(s.rootAbs, dirParam, true)
+	fullPath, relSlash, err := resolveSafePath(rootAbs, dirParam, true)
 	if err != nil {
 		status := http.StatusBadRequest
 		if errors.Is(err, os.ErrNotExist) {
@@ -160,7 +305,7 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 		}
 		// Skip symlinks pointing outside root
 		if info.Mode()&os.ModeSymlink != 0 {
-			if _, _, checkErr := resolveSafePath(s.rootAbs, joinRel(relSlash, entry.Name()), true); checkErr != nil {
+			if _, _, checkErr := resolveSafePath(rootAbs, joinRel(relSlash, entry.Name()), true); checkErr != nil {
 				continue
 			}
 			if targetInfo, statErr := os.Stat(entryAbs); statErr == nil {
@@ -202,7 +347,7 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 		"read_only":            s.readOnly,
 		"allow_delete":         s.allowDelete && !s.readOnly,
 		"chunk_size":           s.chunkSize,
-		"server_root":          s.rootAbs,
+		"server_root":          rootAbs,
 	})
 }
 
@@ -211,12 +356,13 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusMethodNotAllowed, "仅支持 GET/HEAD 请求")
 		return
 	}
+	rootAbs := s.GetRootAbs()
 	pathParam := r.URL.Query().Get("path")
 	if pathParam == "" {
 		writeJSONError(w, http.StatusBadRequest, "缺少 path 参数")
 		return
 	}
-	fullPath, _, err := resolveSafePath(s.rootAbs, pathParam, true)
+	fullPath, _, err := resolveSafePath(rootAbs, pathParam, true)
 	if err != nil {
 		status := http.StatusBadRequest
 		if errors.Is(err, os.ErrNotExist) {
@@ -267,6 +413,7 @@ func (s *Server) handleMkdir(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusForbidden, "当前服务器为只读模式")
 		return
 	}
+	rootAbs := s.GetRootAbs()
 	r.Body = http.MaxBytesReader(w, r.Body, 16*1024)
 	var req struct {
 		Dir  string `json:"dir"`
@@ -281,7 +428,7 @@ func (s *Server) handleMkdir(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	parentAbs, parentRel, err := resolveSafePath(s.rootAbs, req.Dir, true)
+	parentAbs, parentRel, err := resolveSafePath(rootAbs, req.Dir, true)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -291,7 +438,7 @@ func (s *Server) handleMkdir(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	targetAbs := filepath.Join(parentAbs, name)
-	if !isWithinRoot(s.rootAbs, targetAbs) || isSameOrInsideTemp(s.tempAbs, targetAbs) {
+	if !isWithinRoot(rootAbs, targetAbs) || isSameOrInsideTemp(s.tempAbs, targetAbs) {
 		writeJSONError(w, http.StatusForbidden, "目标文件夹名称不可用")
 		return
 	}
@@ -319,8 +466,9 @@ func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusForbidden, "未开启删除权限（启动时可加 -allow-delete 启用）")
 		return
 	}
+	rootAbs := s.GetRootAbs()
 	pathParam := r.URL.Query().Get("path")
-	fullPath, relSlash, err := resolveSafePath(s.rootAbs, pathParam, true)
+	fullPath, relSlash, err := resolveSafePath(rootAbs, pathParam, true)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return

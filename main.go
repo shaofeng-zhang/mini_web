@@ -5,6 +5,7 @@ import (
 	"embed"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -21,6 +23,73 @@ var webFS embed.FS
 
 //go:embed appicon.ico
 var appIconData []byte
+
+type DesktopController struct {
+	ListenAddr        string
+	AccessURL         string
+	LANURLs           []string
+	LogPath           string
+	ChunkMB           int
+	ReadOnly          bool
+	AllowDelete       bool
+	StartMinimized    bool
+	GetRootDir        func() string
+	SetRootDir        func(string) error
+	GetHomepage       func() string
+	SetHomepage       func(string) error
+	GetStartMinimized func() bool
+	SetStartMinimized func(bool) error
+	OnQuit            func()
+}
+
+type uiLogHub struct {
+	mu       sync.Mutex
+	lines    []string
+	maxLines int
+	onAppend func()
+}
+
+func newUILogHub(maxLines int) *uiLogHub {
+	return &uiLogHub{
+		lines:    make([]string, 0, maxLines),
+		maxLines: maxLines,
+	}
+}
+
+func (h *uiLogHub) Write(p []byte) (int, error) {
+	text := strings.ReplaceAll(string(p), "\r\n", "\n")
+	parts := strings.Split(strings.TrimRight(text, "\n"), "\n")
+
+	h.mu.Lock()
+	for _, line := range parts {
+		if line == "" {
+			continue
+		}
+		h.lines = append(h.lines, line)
+	}
+	if len(h.lines) > h.maxLines {
+		h.lines = append([]string(nil), h.lines[len(h.lines)-h.maxLines:]...)
+	}
+	cb := h.onAppend
+	h.mu.Unlock()
+
+	if cb != nil {
+		cb()
+	}
+	return len(p), nil
+}
+
+func (h *uiLogHub) SetListener(cb func()) {
+	h.mu.Lock()
+	h.onAppend = cb
+	h.mu.Unlock()
+}
+
+func (h *uiLogHub) SnapshotCRLF() string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return strings.Join(h.lines, "\r\n")
+}
 
 func localAccessURL(listenAddr string) string {
 	host, port, err := net.SplitHostPort(listenAddr)
@@ -34,6 +103,46 @@ func localAccessURL(listenAddr string) string {
 		return fmt.Sprintf("http://[%s]:%s", host, port)
 	}
 	return fmt.Sprintf("http://%s:%s", host, port)
+}
+
+func collectLANURLs(listenAddr string) []string {
+	host, port, err := net.SplitHostPort(listenAddr)
+	if err != nil {
+		return nil
+	}
+	if host != "" && host != "0.0.0.0" && host != "::" {
+		return nil
+	}
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil
+	}
+	var urls []string
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			var ip net.IP
+			switch v := a.(type) {
+			case *net.IPNet:
+				ip = v.IP
+			case *net.IPAddr:
+				ip = v.IP
+			}
+			if ip == nil || ip.IsLoopback() {
+				continue
+			}
+			if ip4 := ip.To4(); ip4 != nil {
+				urls = append(urls, fmt.Sprintf("http://%s:%s", ip4.String(), port))
+			}
+		}
+	}
+	return urls
 }
 
 func resolveAppBaseDir() string {
@@ -58,63 +167,45 @@ func printAccessURLs(listenAddr string) {
 		log.Printf("监听地址: http://%s", listenAddr)
 		return
 	}
-	fmt.Println("============================================================")
 	if host == "" || host == "0.0.0.0" || host == "::" {
-		if host == "0.0.0.0" {
-			fmt.Printf("  监听范围:       所有 IPv4 网卡 (0.0.0.0:%s)\n", port)
-		} else {
-			fmt.Printf("  监听范围:       所有网卡 IP (IPv4/IPv6，端口 %s)\n", port)
-		}
-		fmt.Printf("  本机访问地址:   http://127.0.0.1:%s\n", port)
-		ifaces, err := net.Interfaces()
-		if err == nil {
-			for _, iface := range ifaces {
-				if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
-					continue
-				}
-				addrs, err := iface.Addrs()
-				if err != nil {
-					continue
-				}
-				for _, a := range addrs {
-					var ip net.IP
-					switch v := a.(type) {
-					case *net.IPNet:
-						ip = v.IP
-					case *net.IPAddr:
-						ip = v.IP
-					}
-					if ip == nil || ip.IsLoopback() {
-						continue
-					}
-					if ip4 := ip.To4(); ip4 != nil {
-						fmt.Printf("  局域网访问地址: http://%s:%s (%s)\n", ip4.String(), port, iface.Name)
-					}
-				}
-			}
+		log.Printf("本机访问地址: http://127.0.0.1:%s", port)
+		for _, u := range collectLANURLs(listenAddr) {
+			log.Printf("局域网访问地址: %s", u)
 		}
 	} else {
-		fmt.Printf("  访问地址: http://%s:%s\n", host, port)
+		log.Printf("访问地址: http://%s:%s", host, port)
 	}
-	fmt.Println("============================================================")
 }
 
 func main() {
 	baseDir := resolveAppBaseDir()
+	configPath := filepath.Join(baseDir, "config.json")
+	cfg := loadAppConfig(configPath)
+
 	defaultDir := filepath.Join(baseDir, "www")
+	if strings.TrimSpace(cfg.DataDir) != "" {
+		defaultDir = cfg.DataDir
+	}
+	defaultAddr := ":8080"
+	if strings.TrimSpace(cfg.ListenAddr) != "" {
+		defaultAddr = cfg.ListenAddr
+	}
+	defaultHomepage := strings.TrimSpace(cfg.Homepage)
 	defaultTempDir := filepath.Join(baseDir, "uploads_tmp")
 
 	dirFlag := flag.String("dir", defaultDir, "共享数据根目录路径（默认：<软件目录>/www）")
-	addrFlag := flag.String("addr", ":8080", "HTTP 监听地址（默认 :8080 监听所有网卡 IP 的 8080 端口）")
+	addrFlag := flag.String("addr", defaultAddr, "HTTP 监听地址（默认 :8080 监听所有网卡 IP 的 8080 端口）")
+	homepageFlag := flag.String("homepage", defaultHomepage, "自定义主页 HTML 文件路径或 URL（留空使用默认内置文件管理页面）")
 	tempDirFlag := flag.String("temp-dir", defaultTempDir, "断点续传临时目录（默认：<软件目录>/uploads_tmp）")
 	chunkMBFlag := flag.Int("chunk-mb", 8, "默认上传分片大小 (MB，默认 8，范围 1-64)")
 	ttlFlag := flag.Duration("upload-ttl", 168*time.Hour, "未完成上传临时文件保留时长 (如 168h=7天，0=不自动清理)")
 	readOnlyFlag := flag.Bool("read-only", false, "只读模式（仅允许浏览与断点续传下载）")
 	allowDeleteFlag := flag.Bool("allow-delete", false, "允许通过网页删除文件或空文件夹")
 	authFlag := flag.String("auth", "", "可选 HTTP Basic 认证 (格式: 用户名:密码)")
-	noTrayFlag := flag.Bool("no-tray", false, "禁用系统托盘图标（纯命令行运行）")
+	noTrayFlag := flag.Bool("no-tray", false, "禁用桌面窗口与系统托盘（纯命令行运行）")
+	minimizedFlag := flag.Bool("minimized", cfg.StartMinimized, "启动时隐藏主界面，直接最小化到系统托盘")
 	autoStartFlag := flag.String("autostart", "", "管理 Windows 开机自启动：on / off / status")
-	logFileFlag := flag.String("log-file", "", "日志文件路径（无黑框后台运行时默认写入 <软件目录>/server.log）")
+	logFileFlag := flag.String("log-file", "", "日志文件路径（默认写入 <软件目录>/server.log）")
 	flag.Parse()
 
 	if *autoStartFlag != "" {
@@ -141,15 +232,35 @@ func main() {
 		return
 	}
 
+	// If another desktop instance is already running, focus its main window and exit.
+	if !*noTrayFlag && focusExistingInstance() {
+		return
+	}
+
 	logPath := strings.TrimSpace(*logFileFlag)
-	if logPath == "" && !isConsoleAttached() {
+	if logPath == "" {
 		logPath = filepath.Join(baseDir, "server.log")
 	}
-	if logPath != "" {
-		if lf, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644); err == nil {
-			defer lf.Close()
-			log.SetOutput(lf)
+	logHub := newUILogHub(200)
+	var writers []io.Writer
+	writers = append(writers, logHub)
+	if isConsoleAttached() {
+		writers = append(writers, os.Stderr)
+	}
+	if lf, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644); err == nil {
+		defer lf.Close()
+		writers = append(writers, lf)
+	}
+	log.SetOutput(io.MultiWriter(writers...))
+	log.SetFlags(log.Ldate | log.Ltime)
+
+	fatalExit := func(format string, args ...any) {
+		msg := fmt.Sprintf(format, args...)
+		log.Println(msg)
+		if !*noTrayFlag && !isConsoleAttached() {
+			showFatalErrorDialog("Win Web 文件服务器 - 启动失败", msg)
 		}
+		os.Exit(1)
 	}
 
 	dirExplicit := false
@@ -160,19 +271,19 @@ func main() {
 	})
 
 	if _, _, err := net.SplitHostPort(*addrFlag); err != nil {
-		log.Fatalf("监听地址格式无效 (%s)，请使用如 :8080 或 0.0.0.0:8080 的格式", *addrFlag)
+		fatalExit("监听地址格式无效 (%s)，请使用如 :8080 或 0.0.0.0:8080 的格式", *addrFlag)
 	}
 
 	if *authFlag != "" {
 		parts := strings.SplitN(*authFlag, ":", 2)
 		if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
-			log.Fatal("-auth 参数格式错误，请使用 用户名:密码")
+			fatalExit("-auth 参数格式错误，请使用 用户名:密码")
 		}
 	}
 
 	rootAbs, err := filepath.Abs(*dirFlag)
 	if err != nil {
-		log.Fatalf("解析共享目录失败: %v", err)
+		fatalExit("解析共享目录失败: %v", err)
 	}
 	rootAbs = filepath.Clean(rootAbs)
 
@@ -180,36 +291,43 @@ func main() {
 	if err != nil {
 		if !dirExplicit && os.IsNotExist(err) {
 			if mkErr := os.MkdirAll(rootAbs, 0755); mkErr != nil {
-				log.Fatalf("自动创建默认数据目录失败 (%s): %v", rootAbs, mkErr)
+				// Fall back to default <baseDir>/www if saved config directory no longer exists.
+				fallback := filepath.Join(baseDir, "www")
+				if fbErr := os.MkdirAll(fallback, 0755); fbErr != nil {
+					fatalExit("自动创建默认数据目录失败 (%s): %v", fallback, fbErr)
+				}
+				log.Printf("原配置目录不可用 (%s)，已回退到默认目录: %s", rootAbs, fallback)
+				rootAbs = fallback
+			} else {
+				log.Printf("已自动创建数据目录: %s", rootAbs)
 			}
-			log.Printf("已自动创建默认数据目录: %s", rootAbs)
 		} else {
-			log.Fatalf("共享目录不存在或无法访问: %s (%v)", rootAbs, err)
+			fatalExit("共享目录不存在或无法访问: %s (%v)", rootAbs, err)
 		}
 	} else if !info.IsDir() {
-		log.Fatalf("共享路径不是有效目录: %s", rootAbs)
+		fatalExit("共享路径不是有效目录: %s", rootAbs)
 	}
 
 	tempAbs, err := filepath.Abs(*tempDirFlag)
 	if err != nil {
-		log.Fatalf("解析临时目录失败: %v", err)
+		fatalExit("解析临时目录失败: %v", err)
 	}
 	tempAbs = filepath.Clean(tempAbs)
 
 	if isWithinRoot(tempAbs, rootAbs) {
-		log.Fatalf("共享数据目录 (%s) 不能与断点临时目录 (%s) 相同或位于其内部", rootAbs, tempAbs)
+		fatalExit("共享数据目录 (%s) 不能与断点临时目录 (%s) 相同或位于其内部", rootAbs, tempAbs)
 	}
 
 	if !*readOnlyFlag {
 		if tInfo, statErr := os.Stat(tempAbs); os.IsNotExist(statErr) {
 			if mkErr := os.MkdirAll(tempAbs, 0755); mkErr != nil {
-				log.Fatalf("自动创建断点临时目录失败 (%s): %v", tempAbs, mkErr)
+				fatalExit("自动创建断点临时目录失败 (%s): %v", tempAbs, mkErr)
 			}
 			log.Printf("已自动创建断点临时目录: %s", tempAbs)
 		} else if statErr != nil {
-			log.Fatalf("无法访问断点临时目录 (%s): %v", tempAbs, statErr)
+			fatalExit("无法访问断点临时目录 (%s): %v", tempAbs, statErr)
 		} else if !tInfo.IsDir() {
-			log.Fatalf("断点临时路径不是有效目录: %s", tempAbs)
+			fatalExit("断点临时路径不是有效目录: %s", tempAbs)
 		}
 	}
 
@@ -223,7 +341,7 @@ func main() {
 
 	indexHTML, err := webFS.ReadFile("web/index.html")
 	if err != nil {
-		log.Fatalf("读取内置前端页面失败: %v", err)
+		fatalExit("读取内置前端页面失败: %v", err)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -236,6 +354,7 @@ func main() {
 
 	srv := &Server{
 		rootAbs:     rootAbs,
+		indexHTML:   indexHTML,
 		tempAbs:     tempAbs,
 		chunkSize:   chunkSize,
 		readOnly:    *readOnlyFlag,
@@ -244,17 +363,14 @@ func main() {
 		uploads:     uploadMgr,
 	}
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/" {
-			http.NotFound(w, r)
-			return
+	if strings.TrimSpace(*homepageFlag) != "" {
+		if err := srv.SetHomepage(*homepageFlag); err != nil {
+			log.Printf("加载自定义主页失败，已回退到默认主页: %v", err)
 		}
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-cache")
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		_, _ = w.Write(indexHTML)
-	})
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", srv.handleRoot)
 	mux.HandleFunc("/api/list", srv.handleList)
 	mux.HandleFunc("/api/download", srv.handleDownload)
 	mux.HandleFunc("/api/mkdir", srv.handleMkdir)
@@ -266,6 +382,11 @@ func main() {
 	mux.HandleFunc("/api/upload/cancel", srv.uploads.handleCancel)
 	mux.HandleFunc("/api/upload/pending", srv.uploads.handlePending)
 
+	ln, err := net.Listen("tcp", *addrFlag)
+	if err != nil {
+		fatalExit("无法监听 %s：%v\n请检查端口是否已被其他程序占用。", *addrFlag, err)
+	}
+
 	httpSrv := &http.Server{
 		Addr:              *addrFlag,
 		Handler:           srv.withAuth(mux),
@@ -276,35 +397,109 @@ func main() {
 		IdleTimeout:  120 * time.Second,
 	}
 
-	log.Printf("共享数据目录: %s", rootAbs)
-	log.Printf("断点临时目录: %s", tempAbs)
-	log.Printf("上传分片大小: %d MB | 只读模式: %v | 允许删除: %v", chunkMB, *readOnlyFlag, *allowDeleteFlag)
-	if *authFlag != "" {
-		log.Printf("已启用 HTTP Basic 认证")
+	var cfgMu sync.Mutex
+	cfg.DataDir = srv.GetRootAbs()
+	cfg.Homepage = srv.GetHomepage()
+	cfg.ListenAddr = *addrFlag
+
+	persistConfig := func() error {
+		cfgMu.Lock()
+		snapshot := cfg
+		cfgMu.Unlock()
+		return saveAppConfig(configPath, snapshot)
+	}
+
+	log.Printf("服务已启动 | 监听: %s | 分片: %d MB", *addrFlag, chunkMB)
+	log.Printf("共享数据目录: %s", srv.GetRootAbs())
+	if hp := srv.GetHomepage(); hp != "" {
+		log.Printf("当前主页: %s", hp)
+	} else {
+		log.Printf("当前主页: 默认内置文件管理页面")
 	}
 	printAccessURLs(*addrFlag)
-	log.Printf("按 Ctrl+C 可安全退出服务器")
 
 	if !*noTrayFlag {
-		closeTray, trayErr := runSystemTray(localAccessURL(*addrFlag), rootAbs, appIconData, stop)
-		if trayErr != nil {
-			log.Printf("启动系统托盘失败（服务将继续后台运行）: %v", trayErr)
+		ctrl := &DesktopController{
+			ListenAddr:     *addrFlag,
+			AccessURL:      localAccessURL(*addrFlag),
+			LANURLs:        collectLANURLs(*addrFlag),
+			LogPath:        logPath,
+			ChunkMB:        chunkMB,
+			ReadOnly:       *readOnlyFlag,
+			AllowDelete:    *allowDeleteFlag,
+			StartMinimized: *minimizedFlag,
+			GetRootDir:     srv.GetRootAbs,
+			SetRootDir: func(newDir string) error {
+				if err := srv.SetRootAbs(newDir); err != nil {
+					return err
+				}
+				cfgMu.Lock()
+				cfg.DataDir = srv.GetRootAbs()
+				cfgMu.Unlock()
+				if err := persistConfig(); err != nil {
+					log.Printf("保存数据目录配置失败: %v", err)
+				}
+				log.Printf("已切换共享数据目录: %s", srv.GetRootAbs())
+				return nil
+			},
+			GetHomepage: srv.GetHomepage,
+			SetHomepage: func(hp string) error {
+				if err := srv.SetHomepage(hp); err != nil {
+					return err
+				}
+				cfgMu.Lock()
+				cfg.Homepage = srv.GetHomepage()
+				cfgMu.Unlock()
+				if err := persistConfig(); err != nil {
+					log.Printf("保存主页配置失败: %v", err)
+				}
+				if cur := srv.GetHomepage(); cur == "" {
+					log.Printf("已恢复默认内置文件管理主页")
+				} else {
+					log.Printf("已设置自定义主页: %s", cur)
+				}
+				return nil
+			},
+			GetStartMinimized: func() bool {
+				cfgMu.Lock()
+				defer cfgMu.Unlock()
+				return cfg.StartMinimized
+			},
+			SetStartMinimized: func(v bool) error {
+				cfgMu.Lock()
+				cfg.StartMinimized = v
+				cfgMu.Unlock()
+				if err := persistConfig(); err != nil {
+					return err
+				}
+				if v {
+					log.Printf("已开启：启动时直接最小化到系统托盘")
+				} else {
+					log.Printf("已关闭：启动时显示主界面窗口")
+				}
+				return nil
+			},
+			OnQuit: stop,
+		}
+
+		closeUI, uiErr := runDesktopUI(ctrl, appIconData, logHub)
+		if uiErr != nil {
+			log.Printf("启动桌面窗口/系统托盘失败（服务将继续后台运行）: %v", uiErr)
 		} else {
-			defer closeTray()
-			log.Printf("已启动系统托盘图标")
+			defer closeUI()
 		}
 	}
 
 	errCh := make(chan error, 1)
 	go func() {
-		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		if err := httpSrv.Serve(ln); err != nil && err != http.ErrServerClosed {
 			errCh <- err
 		}
 	}()
 
 	select {
 	case err := <-errCh:
-		log.Fatalf("服务器启动失败: %v", err)
+		fatalExit("服务器运行异常退出: %v", err)
 	case <-ctx.Done():
 		log.Println("正在安全关闭服务器...")
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

@@ -1,6 +1,7 @@
 //go:build ignore
 
 // gen_syso.go generates rsrc_windows_amd64.syso directly from appicon.ico
+// plus an embedded Windows 10/11 visual-styles & PerMonitorV2 DPI manifest,
 // using only the Go standard library (no windres/rsrc/go-winres required).
 package main
 
@@ -14,10 +15,29 @@ import (
 const (
 	rtIcon      = 3
 	rtGroupIcon = 14
+	rtManifest  = 24
 	langNeutral = 0x0000
 
 	relAMD64Addr32NB = 0x0003
 )
+
+const appManifestXML = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity version="1.0.0.0" processorArchitecture="amd64" name="WinWebFileServer" type="win32"/>
+  <description>Win Web File Server</description>
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>
+    </dependentAssembly>
+  </dependency>
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
+    </windowsSettings>
+  </application>
+</assembly>
+`
 
 type icoDirHeader struct {
 	Reserved uint16
@@ -158,32 +178,37 @@ func main() {
 		_ = binary.Write(&grpBuf, binary.LittleEndian, uint16(i+1))
 	}
 	grpData := grpBuf.Bytes()
+	manifestData := []byte(appManifestXML)
 
 	// Layout .rsrc section:
-	// [root dir: 16 + 2*8 = 32]
+	// [root dir: 16 + 3*8 = 40] (RT_ICON=3, RT_GROUP_ICON=14, RT_MANIFEST=24)
 	// [RT_ICON name dir: 16 + n*8]
 	// [RT_GROUP_ICON name dir: 16 + 1*8 = 24]
+	// [RT_MANIFEST name dir: 16 + 1*8 = 24]
 	// [n lang dirs for RT_ICON: n * 24]
 	// [1 lang dir for RT_GROUP_ICON: 24]
-	// [(n + 1) IMAGE_RESOURCE_DATA_ENTRY structs: (n+1) * 16]
+	// [1 lang dir for RT_MANIFEST: 24]
+	// [(n + 2) IMAGE_RESOURCE_DATA_ENTRY structs: (n+2) * 16]
 	// [n icon image blobs (4-byte aligned)]
 	// [grpData blob (4-byte aligned)]
-	rootDirOff := uint32(0)
-	rtIconDirOff := uint32(16 + 2*8)
+	// [manifestData blob (4-byte aligned)]
+	rtIconDirOff := uint32(16 + 3*8)
 	rtGroupDirOff := rtIconDirOff + uint32(16+n*8)
-	iconLangBase := rtGroupDirOff + uint32(16+8)
+	rtManifestDirOff := rtGroupDirOff + uint32(16+8)
+	iconLangBase := rtManifestDirOff + uint32(16+8)
 	grpLangOff := iconLangBase + uint32(n*24)
-	dataEntryBase := grpLangOff + 24
-	blobOffset := dataEntryBase + uint32((n+1)*16)
+	manifestLangOff := grpLangOff + 24
+	dataEntryBase := manifestLangOff + 24
+	blobOffset := dataEntryBase + uint32((n+2)*16)
 
 	var rsrc bytes.Buffer
 	var relocs []coffReloc
 
-	// Root directory (2 ID entries: RT_ICON=3, RT_GROUP_ICON=14)
-	_ = binary.Write(&rsrc, binary.LittleEndian, resDirTable{NumIDEntries: 2})
+	// Root directory (3 ID entries in ascending order: 3, 14, 24)
+	_ = binary.Write(&rsrc, binary.LittleEndian, resDirTable{NumIDEntries: 3})
 	_ = binary.Write(&rsrc, binary.LittleEndian, resDirEntry{ID: rtIcon, OffsetToData: 0x80000000 | rtIconDirOff})
 	_ = binary.Write(&rsrc, binary.LittleEndian, resDirEntry{ID: rtGroupIcon, OffsetToData: 0x80000000 | rtGroupDirOff})
-	_ = rootDirOff
+	_ = binary.Write(&rsrc, binary.LittleEndian, resDirEntry{ID: rtManifest, OffsetToData: 0x80000000 | rtManifestDirOff})
 
 	// RT_ICON name/id directory
 	_ = binary.Write(&rsrc, binary.LittleEndian, resDirTable{NumIDEntries: uint16(n)})
@@ -199,6 +224,13 @@ func main() {
 	_ = binary.Write(&rsrc, binary.LittleEndian, resDirEntry{
 		ID:           1,
 		OffsetToData: 0x80000000 | grpLangOff,
+	})
+
+	// RT_MANIFEST name/id directory (ID 1)
+	_ = binary.Write(&rsrc, binary.LittleEndian, resDirTable{NumIDEntries: 1})
+	_ = binary.Write(&rsrc, binary.LittleEndian, resDirEntry{
+		ID:           1,
+		OffsetToData: 0x80000000 | manifestLangOff,
 	})
 
 	// Language directories for RT_ICON
@@ -217,11 +249,16 @@ func main() {
 		OffsetToData: dataEntryBase + uint32(n*16),
 	})
 
+	// Language directory for RT_MANIFEST
+	_ = binary.Write(&rsrc, binary.LittleEndian, resDirTable{NumIDEntries: 1})
+	_ = binary.Write(&rsrc, binary.LittleEndian, resDirEntry{
+		ID:           langNeutral,
+		OffsetToData: dataEntryBase + uint32((n+1)*16),
+	})
+
 	// IMAGE_RESOURCE_DATA_ENTRY entries + record relocations
 	curBlob := blobOffset
-	imgOffsets := make([]uint32, n)
 	for i := 0; i < n; i++ {
-		imgOffsets[i] = curBlob
 		relocs = append(relocs, coffReloc{
 			VirtualAddress:   uint32(rsrc.Len()),
 			SymbolTableIndex: 0,
@@ -243,16 +280,31 @@ func main() {
 		OffsetToData: grpOffset,
 		Size:         uint32(len(grpData)),
 	})
+	curBlob = align4(curBlob + uint32(len(grpData)))
 
-	// Image payloads
-	for i, img := range images {
+	manifestOffset := curBlob
+	relocs = append(relocs, coffReloc{
+		VirtualAddress:   uint32(rsrc.Len()),
+		SymbolTableIndex: 0,
+		Type:             relAMD64Addr32NB,
+	})
+	_ = binary.Write(&rsrc, binary.LittleEndian, resDataEntry{
+		OffsetToData: manifestOffset,
+		Size:         uint32(len(manifestData)),
+	})
+
+	// Payloads
+	for _, img := range images {
 		rsrc.Write(img)
 		for uint32(rsrc.Len()) < align4(uint32(rsrc.Len())) {
 			rsrc.WriteByte(0)
 		}
-		_ = imgOffsets[i]
 	}
 	rsrc.Write(grpData)
+	for uint32(rsrc.Len()) < align4(uint32(rsrc.Len())) {
+		rsrc.WriteByte(0)
+	}
+	rsrc.Write(manifestData)
 	for uint32(rsrc.Len()) < align4(uint32(rsrc.Len())) {
 		rsrc.WriteByte(0)
 	}
@@ -299,5 +351,5 @@ func main() {
 		fmt.Fprintf(os.Stderr, "写入 %s 失败: %v\n", outPath, err)
 		os.Exit(1)
 	}
-	fmt.Printf("已生成 %s (%d 字节，包含 %d 个图标分辨率)\n", outPath, out.Len(), n)
+	fmt.Printf("已生成 %s（包含 %d 个图标分辨率及 Win11 现代控件清单）\n", outPath, n)
 }

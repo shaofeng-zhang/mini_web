@@ -12,7 +12,13 @@ func setAutoStartEnabled(enable bool) error {
 	return fmt.Errorf("开机自启动仅在 Windows 上支持")
 }
 
-func runSystemTray(accessURL, rootDir string, iconData []byte, onQuit func()) (closeFn func(), err error) {
+func focusExistingInstance() bool {
+	return false
+}
+
+func showFatalErrorDialog(title, message string) {}
+
+func runDesktopUI(ctrl *DesktopController, iconData []byte, logHub *uiLogHub) (closeFn func(), err error) {
 	return func() {}, nil
 }
 

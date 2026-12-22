@@ -17,7 +17,6 @@ const (
 	hkeyCurrentUser = 0x80000001
 	keyQueryValue   = 0x0001
 	keySetValue     = 0x0002
-	keyRead         = 0x20019
 	regSZ           = 1
 )
 
@@ -36,6 +35,7 @@ func buildAutoStartCommand() (string, error) {
 		return "", fmt.Errorf("获取可执行文件路径失败: %w", err)
 	}
 	parts := []string{quoteWinArg(exePath)}
+	hasMinimized := false
 	args := os.Args[1:]
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
@@ -48,7 +48,13 @@ func buildAutoStartCommand() (string, error) {
 		if strings.HasPrefix(lower, "-autostart=") || strings.HasPrefix(lower, "--autostart=") {
 			continue
 		}
+		if lower == "-minimized" || lower == "--minimized" || strings.HasPrefix(lower, "-minimized=") || strings.HasPrefix(lower, "--minimized=") {
+			hasMinimized = true
+		}
 		parts = append(parts, quoteWinArg(arg))
+	}
+	if !hasMinimized {
+		parts = append(parts, "-minimized")
 	}
 	return strings.Join(parts, " "), nil
 }
