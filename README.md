@@ -77,6 +77,7 @@ mini_web/
 │   └── index.html          # 内嵌零外部 CDN 依赖的 Web 文件管理前端
 ├── build.bat               # Windows 一键编译四平台（Win/Linux × x86_64/aarch64）脚本
 ├── start.bat               # Windows 快捷启动脚本
+├── LICENSE                 # MIT 开源协议
 └── dist/                   # build.bat 生成的四平台可执行文件输出目录
 ```
 
@@ -198,3 +199,9 @@ sudo firewall-cmd --reload
   ```
 - **跨盘合并**：当数据目录切换至与 `uploads_tmp` 不同的磁盘分区时，上传合并会自动回退为安全复制后清理临时文件；若需大文件秒级原子合并，可通过 `-temp-dir` 将临时目录指定在数据目录同盘符下。
 - **公网安全**：本程序未内置 TLS 加密；如需暴露到公网，建议前置 Nginx / Caddy 启用 HTTPS 并配合 `-auth` 参数使用。
+
+---
+
+## 开源协议
+
+本项目基于 [MIT License](LICENSE) 开源，版权归 `shaofeng-zhang` 所有。
