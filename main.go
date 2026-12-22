@@ -258,7 +258,7 @@ func main() {
 		msg := fmt.Sprintf(format, args...)
 		log.Println(msg)
 		if !*noTrayFlag && !isConsoleAttached() {
-			showFatalErrorDialog("Win Web 文件服务器 - 启动失败", msg)
+			showFatalErrorDialog("mini_web文件服务器 - 启动失败", msg)
 		}
 		os.Exit(1)
 	}

@@ -15,7 +15,7 @@ import (
 
 const (
 	mainWindowClassName = "WinWebFileServerMainClass"
-	mainWindowTitle     = "Win Web 文件服务器"
+	mainWindowTitle     = "mini_web文件服务器"
 
 	wmNull           = 0x0000
 	wmDestroy        = 0x0002
@@ -291,6 +291,7 @@ var (
 	procEnableWindow              = modUser32.NewProc("EnableWindow")
 	procGetSystemMetrics          = modUser32.NewProc("GetSystemMetrics")
 	procAdjustWindowRectEx        = modUser32.NewProc("AdjustWindowRectEx")
+	procAdjustWindowRectExForDpi  = modUser32.NewProc("AdjustWindowRectExForDpi")
 	procFindWindowW               = modUser32.NewProc("FindWindowW")
 	procMessageBoxW               = modUser32.NewProc("MessageBoxW")
 	procGetDpiForWindow           = modUser32.NewProc("GetDpiForWindow")
@@ -485,7 +486,7 @@ func (a *desktopAppState) hideMainWindow(withHint bool) {
 	procShowWindow.Call(a.hwnd, swHide)
 	if withHint && !a.shownMinimizeTip {
 		a.shownMinimizeTip = true
-		a.showTrayBalloon("Win Web 文件服务器", "程序已最小化到系统托盘，文件服务仍在后台运行。点击托盘图标可重新打开主界面。")
+		a.showTrayBalloon("mini_web文件服务器", "程序已最小化到系统托盘，文件服务仍在后台运行。点击托盘图标可重新打开主界面。")
 	}
 }
 
@@ -884,7 +885,7 @@ func (a *desktopAppState) buildMainWindowControls(hInstance uintptr) {
 	y := s(14)
 
 	// Header title & status line
-	createControl(0, "STATIC", "Win Web 文件服务器", wsChild|wsVisible|ssLeft, pad, y, innerW, s(26), a.hwnd, 0, hInstance, a.fontTitle)
+	createControl(0, "STATIC", "mini_web文件服务器", wsChild|wsVisible|ssLeft, pad, y, innerW, s(26), a.hwnd, 0, hInstance, a.fontTitle)
 	y += s(26)
 
 	modeText := "读写模式"
@@ -1135,8 +1136,12 @@ func runDesktopUI(ctrl *DesktopController, iconData []byte, logHub *uiLogHub) (c
 		}
 
 		dpi := getWindowDPI(hwnd)
-		clientRect := rect{Right: dpiScale(640, dpi), Bottom: dpiScale(522, dpi)}
-		procAdjustWindowRectEx.Call(uintptr(unsafe.Pointer(&clientRect)), uintptr(style), 0, 0)
+		clientRect := rect{Right: dpiScale(640, dpi), Bottom: dpiScale(564, dpi)}
+		if procAdjustWindowRectExForDpi.Find() == nil {
+			procAdjustWindowRectExForDpi.Call(uintptr(unsafe.Pointer(&clientRect)), uintptr(style), 0, 0, uintptr(dpi))
+		} else {
+			procAdjustWindowRectEx.Call(uintptr(unsafe.Pointer(&clientRect)), uintptr(style), 0, 0)
+		}
 		winW := clientRect.Right - clientRect.Left
 		winH := clientRect.Bottom - clientRect.Top
 		scrW, _, _ := procGetSystemMetrics.Call(smCxScreen)
@@ -1177,7 +1182,7 @@ func runDesktopUI(ctrl *DesktopController, iconData []byte, logHub *uiLogHub) (c
 			UCallbackMessage: wmTrayCallback,
 			HIcon:            hIcon,
 		}
-		tip := fmt.Sprintf("Win Web 文件服务器 (%s)", ctrl.AccessURL)
+		tip := fmt.Sprintf("mini_web文件服务器 (%s)", ctrl.AccessURL)
 		tipUTF16, _ := syscall.UTF16FromString(tip)
 		copy(a.nid.SzTip[:len(a.nid.SzTip)-1], tipUTF16)
 
