@@ -36,6 +36,12 @@
 - **断点续传下载**：基于 `http.ServeContent`，原生支持 `Accept-Ranges: bytes`、`Range`、`If-Range`（强 `ETag` 校验）、`206 Partial Content`、`416`、`HEAD` 及 RFC 5987 中文/长文件名下载头，兼容主流浏览器、IDM、aria2 与 `curl -C -`。
 - **分片断点续传上传**：默认 `8 MB` 分片，纯 JS SHA-256 局部内容指纹（局域网纯 `http://` 下无需 HTTPS 即可使用），支持实时进度/速率/ETA、暂停/继续、网络波动指数退避重试、刷新页面或重启服务端后继续续传、多文件排队、拖拽上传与同名冲突处理（默认自动重命名，可选覆盖）。
 
+### 5. 内置 FTP 与 TFTP 文件服务（纯标准库实现）
+- **共享同一数据目录**：FTP 与 TFTP 与 HTTP 共享当前数据目录，并在主界面/托盘切换数据目录时实时热生效，同时复用防路径穿越、符号链接越界拦截与隐藏 `uploads_tmp` 机制。
+- **FTP 服务端（默认 TCP `:21`）**：支持 UTF-8 文件名、被动模式（`PASV`/`EPSV`，支持自定义被动端口范围与 NAT 公网 IP 宣告）、主动模式（`PORT`/`EPRT`）、`MLSD`/`MLST`/`LIST`/`NLST`、`REST` 断点续传下载与上传、可选账号密码认证（`-ftp-auth`）或匿名登录、`-read-only` 只读与 `-allow-delete` 删除权限控制。
+- **TFTP 服务端（默认 UDP `:69`）**：支持 RFC 1350 `RRQ`/`WRQ`、`octet`/`netascii` 模式、RFC 2347/2348/2349 选项协商（`blksize`、`tsize`、`timeout`）、大文件块号回绕与原子落盘写入，兼容 Windows/Linux `tftp`、`curl`、PXE 启动以及路由器/交换机固件传输。
+- **桌面界面一键启停**：可在 Windows 主界面或系统托盘右键菜单随时勾选启停 FTP / TFTP、修改端口并一键复制访问地址，开关与端口自动持久化至 `config.json`。
+
 ---
 
 ## 默认运行配置
@@ -65,6 +71,9 @@ mini_web/
 ├── config.go               # config.json 持久化读写（原子替换）
 ├── handlers.go             # 文件列表、断点下载、自定义主页与静态资源路由、目录创建/删除、Basic 认证
 ├── upload.go               # 分片断点续传管理、线程安全目录引用与过期临时文件清理
+├── ftp.go                  # 纯标准库 FTP 服务端（PASV/EPSV/PORT/MLSD/REST/UTF-8）
+├── tftp.go                 # 纯标准库 TFTP 服务端（RFC 1350 + blksize/tsize/timeout 选项协商）
+├── ftp_tftp_test.go        # FTP / TFTP 协议与安全集成测试
 ├── pathutil.go             # 防路径穿越/符号链接越界、Windows 文件名校验、RFC 5987 编码
 ├── tray_windows.go         # Windows 独立 GUI 主窗口、高 DPI 适配、系统托盘菜单、原生目录/文件选择器
 ├── tray_other.go           # 非 Windows 平台占位实现（保证 Linux 跨平台编译）
@@ -133,8 +142,15 @@ go build -trimpath -ldflags="-s -w" -o dist\mini_web_linux_arm64 .
 | `-chunk-mb` | `8` | 上传分片大小（MB，范围 `1`–`64`） |
 | `-upload-ttl` | `168h` | 未完成上传临时文件保留时长（`0` 表示不自动清理） |
 | `-read-only` | `false` | 只读模式（禁用上传、新建文件夹与删除） |
-| `-allow-delete` | `false` | 允许通过网页删除文件或空文件夹 |
+| `-allow-delete` | `false` | 允许通过网页/FTP 删除文件或空文件夹 |
 | `-auth` | 空 | 启用 HTTP Basic 认证，格式 `用户名:密码` |
+| `-ftp` | `config.json` 或 `false` | 启用 FTP 文件服务（共享当前数据目录） |
+| `-ftp-addr` | `config.json` 或 `:21` | FTP 监听地址（如 `:21` 或 `:2121`） |
+| `-ftp-auth` | `config.json` 或空 | 可选 FTP 登录认证，格式 `用户名:密码`（留空允许匿名登录） |
+| `-ftp-pasv-ports` | 空 | 可选 FTP 被动模式端口范围（如 `50000-50100`，留空自动分配） |
+| `-ftp-public-ip` | 空 | 可选 FTP 被动模式对外宣告 IPv4 地址（NAT/端口映射场景使用） |
+| `-tftp` | `config.json` 或 `false` | 启用 TFTP UDP 文件服务（共享当前数据目录） |
+| `-tftp-addr` | `config.json` 或 `:69` | TFTP UDP 监听地址（如 `:69` 或 `:6969`） |
 | `-minimized` | `config.json` 或 `false` | 启动时隐藏主界面，直接最小化到系统托盘（仅 Windows） |
 | `-no-tray` | `false` | 禁用桌面主界面与系统托盘（纯命令行模式运行） |
 | `-autostart` | 空 | 命令行管理 Windows 开机自启动：`on` 开启 / `off` 关闭 / `status` 查看状态 |
@@ -146,6 +162,9 @@ go build -trimpath -ldflags="-s -w" -o dist\mini_web_linux_arm64 .
 # Windows：指定端口与 Basic 认证启动
 .\mini_web.exe -addr ":9000" -auth "admin:123456"
 
+# Windows：同时开启 HTTP + FTP（带认证）+ TFTP
+.\mini_web.exe -ftp -ftp-addr ":21" -ftp-auth "admin:123456" -tftp -tftp-addr ":69"
+
 # Windows：指定自定义主页并静默启动到托盘
 .\mini_web.exe -homepage "F:\httpd\www\home.html" -minimized
 
@@ -156,9 +175,9 @@ go build -trimpath -ldflags="-s -w" -o dist\mini_web_linux_arm64 .
 ```
 
 ```bash
-# Linux (x86_64 / aarch64)：赋权并运行
+# Linux (x86_64 / aarch64)：赋权并运行（非 root 可使用高位端口开启 FTP/TFTP）
 chmod +x mini_web_linux_arm64
-./mini_web_linux_arm64 -dir /srv/share -addr :8080 -allow-delete
+./mini_web_linux_arm64 -dir /srv/share -addr :8080 -ftp -ftp-addr :2121 -tftp -tftp-addr :6969 -allow-delete
 ```
 
 ---

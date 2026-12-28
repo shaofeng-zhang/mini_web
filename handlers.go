@@ -19,6 +19,7 @@ type Server struct {
 	rootAbs     string
 	homepage    string
 	indexHTML   []byte
+	appIcon     []byte
 	tempAbs     string
 	chunkSize   int64
 	readOnly    bool
@@ -116,6 +117,17 @@ func (s *Server) serveBuiltinIndex(w http.ResponseWriter) {
 	_, _ = w.Write(s.indexHTML)
 }
 
+func (s *Server) serveFavicon(w http.ResponseWriter, r *http.Request) {
+	if len(s.appIcon) == 0 {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "image/x-icon")
+	w.Header().Set("Cache-Control", "public, max-age=86400")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	_, _ = w.Write(s.appIcon)
+}
+
 func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/files" || r.URL.Path == "/files/" {
 		s.serveBuiltinIndex(w)
@@ -124,6 +136,10 @@ func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 
 	hp := s.GetHomepage()
 	if hp == "" {
+		if r.URL.Path == "/favicon.ico" {
+			s.serveFavicon(w, r)
+			return
+		}
 		if r.URL.Path != "/" {
 			http.NotFound(w, r)
 			return
@@ -134,6 +150,10 @@ func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 
 	lower := strings.ToLower(hp)
 	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+		if r.URL.Path == "/favicon.ico" {
+			s.serveFavicon(w, r)
+			return
+		}
 		if r.URL.Path == "/" {
 			http.Redirect(w, r, hp, http.StatusFound)
 			return
@@ -163,6 +183,10 @@ func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 			http.ServeFile(w, r, assetPath)
 			return
 		}
+	}
+	if r.URL.Path == "/favicon.ico" {
+		s.serveFavicon(w, r)
+		return
 	}
 	http.NotFound(w, r)
 }

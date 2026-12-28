@@ -141,6 +141,10 @@ const (
 	cmdHideToTray     = 1011
 	cmdOpenLogFile    = 1012
 	cmdExitApp        = 1013
+	cmdToggleFTP      = 1014
+	cmdCopyFTPURL     = 1015
+	cmdToggleTFTP     = 1016
+	cmdCopyTFTPURL    = 1017
 )
 
 type guid struct {
@@ -288,6 +292,7 @@ var (
 	procShowWindow                = modUser32.NewProc("ShowWindow")
 	procUpdateWindow              = modUser32.NewProc("UpdateWindow")
 	procSetWindowTextW            = modUser32.NewProc("SetWindowTextW")
+	procGetWindowTextW            = modUser32.NewProc("GetWindowTextW")
 	procEnableWindow              = modUser32.NewProc("EnableWindow")
 	procGetSystemMetrics          = modUser32.NewProc("GetSystemMetrics")
 	procAdjustWindowRectEx        = modUser32.NewProc("AdjustWindowRectEx")
@@ -335,6 +340,14 @@ type desktopAppState struct {
 	edDataDir       uintptr
 	edHomepage      uintptr
 	btnResetHome    uintptr
+	chkFTP          uintptr
+	edFTPPort       uintptr
+	lblFTPStatus    uintptr
+	btnCopyFTP      uintptr
+	chkTFTP         uintptr
+	edTFTPPort      uintptr
+	lblTFTPStatus   uintptr
+	btnCopyTFTP     uintptr
 	chkAutoStart    uintptr
 	chkStartMin     uintptr
 	edLogs          uintptr
@@ -431,6 +444,18 @@ func setControlText(hwnd uintptr, text string) {
 	procSetWindowTextW.Call(hwnd, uintptr(unsafe.Pointer(p)))
 }
 
+func getControlText(hwnd uintptr) string {
+	if hwnd == 0 {
+		return ""
+	}
+	buf := make([]uint16, 256)
+	n, _, _ := procGetWindowTextW.Call(hwnd, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+	if n == 0 {
+		return ""
+	}
+	return syscall.UTF16ToString(buf[:n])
+}
+
 func setControlFont(hwnd, hFont uintptr) {
 	if hwnd != 0 && hFont != 0 {
 		procSendMessageW.Call(hwnd, wmSetFont, hFont, 1)
@@ -503,6 +528,50 @@ func (a *desktopAppState) syncControls() {
 	} else {
 		setControlText(a.edHomepage, hp)
 		procEnableWindow.Call(a.btnResetHome, 1)
+	}
+
+	if a.ctrl.GetFTPStatus != nil {
+		running, addr, accessURL := a.ctrl.GetFTPStatus()
+		portStr := extractPortString(addr, "21")
+		if running {
+			procSendMessageW.Call(a.chkFTP, bmSetCheck, bstChecked, 0)
+			setControlText(a.edFTPPort, portStr)
+			procEnableWindow.Call(a.edFTPPort, 0)
+			procEnableWindow.Call(a.btnCopyFTP, 1)
+			authTag := "匿名"
+			if a.ctrl.FTPAuthEnabled {
+				authTag = "认证"
+			}
+			setControlText(a.lblFTPStatus, fmt.Sprintf("● 运行中 %s (%s)", accessURL, authTag))
+		} else {
+			procSendMessageW.Call(a.chkFTP, bmSetCheck, bstUnchecked, 0)
+			if strings.TrimSpace(getControlText(a.edFTPPort)) == "" {
+				setControlText(a.edFTPPort, portStr)
+			}
+			procEnableWindow.Call(a.edFTPPort, 1)
+			procEnableWindow.Call(a.btnCopyFTP, 0)
+			setControlText(a.lblFTPStatus, "未启动（勾选开启后共享当前数据目录）")
+		}
+	}
+
+	if a.ctrl.GetTFTPStatus != nil {
+		running, addr, accessURL := a.ctrl.GetTFTPStatus()
+		portStr := extractPortString(addr, "69")
+		if running {
+			procSendMessageW.Call(a.chkTFTP, bmSetCheck, bstChecked, 0)
+			setControlText(a.edTFTPPort, portStr)
+			procEnableWindow.Call(a.edTFTPPort, 0)
+			procEnableWindow.Call(a.btnCopyTFTP, 1)
+			setControlText(a.lblTFTPStatus, fmt.Sprintf("● 运行中 %s (UDP)", accessURL))
+		} else {
+			procSendMessageW.Call(a.chkTFTP, bmSetCheck, bstUnchecked, 0)
+			if strings.TrimSpace(getControlText(a.edTFTPPort)) == "" {
+				setControlText(a.edTFTPPort, portStr)
+			}
+			procEnableWindow.Call(a.edTFTPPort, 1)
+			procEnableWindow.Call(a.btnCopyTFTP, 0)
+			setControlText(a.lblTFTPStatus, "未启动（勾选开启 UDP TFTP 文件传输）")
+		}
 	}
 
 	if isAutoStartEnabled() {
@@ -781,6 +850,24 @@ func (a *desktopAppState) showContextMenu() {
 	appendMenuItem(menu, mfString, cmdCopyURL, "复制访问地址")
 	appendMenuItem(menu, mfSeparator, 0, "")
 
+	if a.ctrl.GetFTPStatus != nil {
+		ftpRun, ftpAddr, _ := a.ctrl.GetFTPStatus()
+		ftpFlags := uint32(mfString | mfUnchecked)
+		if ftpRun {
+			ftpFlags = uint32(mfString | mfChecked)
+		}
+		appendMenuItem(menu, ftpFlags, cmdToggleFTP, fmt.Sprintf("启用 FTP 服务 (:%s)", extractPortString(ftpAddr, "21")))
+	}
+	if a.ctrl.GetTFTPStatus != nil {
+		tftpRun, tftpAddr, _ := a.ctrl.GetTFTPStatus()
+		tftpFlags := uint32(mfString | mfUnchecked)
+		if tftpRun {
+			tftpFlags = uint32(mfString | mfChecked)
+		}
+		appendMenuItem(menu, tftpFlags, cmdToggleTFTP, fmt.Sprintf("启用 TFTP 服务 (UDP :%s)", extractPortString(tftpAddr, "69")))
+	}
+	appendMenuItem(menu, mfSeparator, 0, "")
+
 	autoFlags := uint32(mfString | mfUnchecked)
 	if isAutoStartEnabled() {
 		autoFlags = uint32(mfString | mfChecked)
@@ -871,6 +958,52 @@ func (a *desktopAppState) handleToggleStartMinimized() {
 	a.syncControls()
 }
 
+func (a *desktopAppState) handleToggleFTP(fromCheckbox bool) {
+	if a.ctrl.SetFTPEnabled == nil || a.ctrl.GetFTPStatus == nil {
+		return
+	}
+	running, curAddr, _ := a.ctrl.GetFTPStatus()
+	var target bool
+	if fromCheckbox {
+		chk, _, _ := procSendMessageW.Call(a.chkFTP, bmGetCheck, 0, 0)
+		target = chk == bstChecked
+	} else {
+		target = !running
+	}
+	portInput := strings.TrimSpace(getControlText(a.edFTPPort))
+	if portInput == "" {
+		portInput = curAddr
+	}
+	if err := a.ctrl.SetFTPEnabled(target, portInput); err != nil {
+		log.Printf("切换 FTP 服务状态失败: %v", err)
+		showMessageBox(a.hwnd, "FTP 服务", err.Error(), mbOK|mbIconError)
+	}
+	a.syncControls()
+}
+
+func (a *desktopAppState) handleToggleTFTP(fromCheckbox bool) {
+	if a.ctrl.SetTFTPEnabled == nil || a.ctrl.GetTFTPStatus == nil {
+		return
+	}
+	running, curAddr, _ := a.ctrl.GetTFTPStatus()
+	var target bool
+	if fromCheckbox {
+		chk, _, _ := procSendMessageW.Call(a.chkTFTP, bmGetCheck, 0, 0)
+		target = chk == bstChecked
+	} else {
+		target = !running
+	}
+	portInput := strings.TrimSpace(getControlText(a.edTFTPPort))
+	if portInput == "" {
+		portInput = curAddr
+	}
+	if err := a.ctrl.SetTFTPEnabled(target, portInput); err != nil {
+		log.Printf("切换 TFTP 服务状态失败: %v", err)
+		showMessageBox(a.hwnd, "TFTP 服务", err.Error(), mbOK|mbIconError)
+	}
+	a.syncControls()
+}
+
 func (a *desktopAppState) buildMainWindowControls(hInstance uintptr) {
 	dpi := getWindowDPI(a.hwnd)
 	s := func(px int32) int32 { return dpiScale(px, dpi) }
@@ -894,7 +1027,7 @@ func (a *desktopAppState) buildMainWindowControls(hInstance uintptr) {
 	} else if a.ctrl.AllowDelete {
 		modeText = "读写 + 允许删除"
 	}
-	statusText := fmt.Sprintf("● 服务运行中  |  监听端口: %s  |  分片: %d MB  |  %s", a.ctrl.ListenAddr, a.ctrl.ChunkMB, modeText)
+	statusText := fmt.Sprintf("● 服务运行中  |  HTTP: %s  |  分片: %d MB  |  %s", a.ctrl.ListenAddr, a.ctrl.ChunkMB, modeText)
 	createControl(0, "STATIC", statusText, wsChild|wsVisible|ssLeft, pad, y, innerW, s(20), a.hwnd, 0, hInstance, a.fontNormal)
 	y += s(28)
 
@@ -942,7 +1075,43 @@ func (a *desktopAppState) buildMainWindowControls(hInstance uintptr) {
 	a.btnResetHome = createControl(0, "BUTTON", "恢复默认", wsChild|wsVisible|wsTabStop|bsPushButton, bx, y+s(25), btn2W, s(28), a.hwnd, cmdResetHomepage, hInstance, a.fontNormal)
 	y += grp3H + s(10)
 
-	// Group 4: 启动与托盘选项
+	// Group 4: FTP / TFTP 文件服务
+	grpFTPH := s(88)
+	createControl(0, "BUTTON", "FTP / TFTP 文件服务（共享当前数据目录）", wsChild|wsVisible|bsGroupBox, pad, y, innerW, grpFTPH, a.hwnd, 0, hInstance, a.fontNormal)
+	chkW := s(112)
+	lblPortW := s(36)
+	edPortW := s(56)
+	copyBtnW := s(82)
+	copyBtnX := pad + innerW - s(12) - copyBtnW
+	statusX := pad + s(12) + chkW + s(4) + lblPortW + s(2) + edPortW + s(10)
+	statusW := copyBtnX - statusX - gap
+
+	// Row 1: FTP
+	a.chkFTP = createControl(0, "BUTTON", "启用 FTP 服务", wsChild|wsVisible|wsTabStop|bsAutoCheckBox,
+		pad+s(12), y+s(24), chkW, s(22), a.hwnd, cmdToggleFTP, hInstance, a.fontNormal)
+	createControl(0, "STATIC", "端口:", wsChild|wsVisible|ssLeft,
+		pad+s(12)+chkW+s(4), y+s(26), lblPortW, s(20), a.hwnd, 0, hInstance, a.fontNormal)
+	a.edFTPPort = createControl(wsExClientEdge, "EDIT", "21", wsChild|wsVisible|wsTabStop|esAutoHScroll,
+		pad+s(12)+chkW+s(4)+lblPortW+s(2), y+s(23), edPortW, s(24), a.hwnd, 0, hInstance, a.fontNormal)
+	a.lblFTPStatus = createControl(0, "STATIC", "未启动", wsChild|wsVisible|ssLeft,
+		statusX, y+s(26), statusW, s(20), a.hwnd, 0, hInstance, a.fontNormal)
+	a.btnCopyFTP = createControl(0, "BUTTON", "复制地址", wsChild|wsVisible|wsTabStop|bsPushButton,
+		copyBtnX, y+s(22), copyBtnW, s(26), a.hwnd, cmdCopyFTPURL, hInstance, a.fontNormal)
+
+	// Row 2: TFTP
+	a.chkTFTP = createControl(0, "BUTTON", "启用 TFTP 服务", wsChild|wsVisible|wsTabStop|bsAutoCheckBox,
+		pad+s(12), y+s(56), chkW, s(22), a.hwnd, cmdToggleTFTP, hInstance, a.fontNormal)
+	createControl(0, "STATIC", "端口:", wsChild|wsVisible|ssLeft,
+		pad+s(12)+chkW+s(4), y+s(58), lblPortW, s(20), a.hwnd, 0, hInstance, a.fontNormal)
+	a.edTFTPPort = createControl(wsExClientEdge, "EDIT", "69", wsChild|wsVisible|wsTabStop|esAutoHScroll,
+		pad+s(12)+chkW+s(4)+lblPortW+s(2), y+s(55), edPortW, s(24), a.hwnd, 0, hInstance, a.fontNormal)
+	a.lblTFTPStatus = createControl(0, "STATIC", "未启动", wsChild|wsVisible|ssLeft,
+		statusX, y+s(58), statusW, s(20), a.hwnd, 0, hInstance, a.fontNormal)
+	a.btnCopyTFTP = createControl(0, "BUTTON", "复制地址", wsChild|wsVisible|wsTabStop|bsPushButton,
+		copyBtnX, y+s(54), copyBtnW, s(26), a.hwnd, cmdCopyTFTPURL, hInstance, a.fontNormal)
+	y += grpFTPH + s(10)
+
+	// Group 5: 启动与托盘选项
 	grp4H := s(68)
 	createControl(0, "BUTTON", "启动与托盘选项", wsChild|wsVisible|bsGroupBox, pad, y, innerW, grp4H, a.hwnd, 0, hInstance, a.fontNormal)
 	a.chkAutoStart = createControl(0, "BUTTON", "开机自动启动（随 Windows 启动并驻留系统托盘）", wsChild|wsVisible|wsTabStop|bsAutoCheckBox,
@@ -951,8 +1120,8 @@ func (a *desktopAppState) buildMainWindowControls(hInstance uintptr) {
 		pad+s(14), y+s(44), innerW-s(28), s(20), a.hwnd, cmdToggleStartMin, hInstance, a.fontNormal)
 	y += grp4H + s(10)
 
-	// Group 5: 运行日志
-	grp5H := s(126)
+	// Group 6: 运行日志
+	grp5H := s(116)
 	createControl(0, "BUTTON", "运行日志", wsChild|wsVisible|bsGroupBox, pad, y, innerW, grp5H, a.hwnd, 0, hInstance, a.fontNormal)
 	a.edLogs = createControl(wsExClientEdge, "EDIT", "", wsChild|wsVisible|wsVScroll|esMultiline|esReadOnly|esAutoVScroll,
 		pad+s(12), y+s(22), innerW-s(24), grp5H-s(32), a.hwnd, 0, hInstance, a.fontMono)
@@ -1035,6 +1204,30 @@ func desktopWndProc(hwnd uintptr, uMsg uint32, wParam, lParam uintptr) uintptr {
 			a.handleSelectHomepage()
 		case cmdResetHomepage:
 			a.handleResetHomepage()
+		case cmdToggleFTP:
+			a.handleToggleFTP(fromCtrl)
+		case cmdCopyFTPURL:
+			if a.ctrl.GetFTPStatus != nil {
+				_, _, ftpURL := a.ctrl.GetFTPStatus()
+				if err := copyToClipboard(ftpURL); err != nil {
+					log.Printf("复制 FTP 地址失败: %v", err)
+				} else {
+					log.Printf("已复制 FTP 访问地址: %s", ftpURL)
+					a.showTrayBalloon("已复制 FTP 地址", ftpURL)
+				}
+			}
+		case cmdToggleTFTP:
+			a.handleToggleTFTP(fromCtrl)
+		case cmdCopyTFTPURL:
+			if a.ctrl.GetTFTPStatus != nil {
+				_, _, tftpURL := a.ctrl.GetTFTPStatus()
+				if err := copyToClipboard(tftpURL); err != nil {
+					log.Printf("复制 TFTP 地址失败: %v", err)
+				} else {
+					log.Printf("已复制 TFTP 地址: %s", tftpURL)
+					a.showTrayBalloon("已复制 TFTP 地址", tftpURL)
+				}
+			}
 		case cmdToggleAutoRun:
 			a.handleToggleAutoStart(fromCtrl)
 		case cmdToggleStartMin:
@@ -1127,7 +1320,7 @@ func runDesktopUI(ctrl *DesktopController, iconData []byte, logHub *uiLogHub) (c
 			uintptr(unsafe.Pointer(className)),
 			uintptr(unsafe.Pointer(windowTitle)),
 			uintptr(style),
-			100, 100, 660, 560,
+			100, 100, 660, 680,
 			0, 0, hInstance, 0,
 		)
 		if hwnd == 0 {
@@ -1136,7 +1329,7 @@ func runDesktopUI(ctrl *DesktopController, iconData []byte, logHub *uiLogHub) (c
 		}
 
 		dpi := getWindowDPI(hwnd)
-		clientRect := rect{Right: dpiScale(640, dpi), Bottom: dpiScale(564, dpi)}
+		clientRect := rect{Right: dpiScale(640, dpi), Bottom: dpiScale(648, dpi)}
 		if procAdjustWindowRectExForDpi.Find() == nil {
 			procAdjustWindowRectExForDpi.Call(uintptr(unsafe.Pointer(&clientRect)), uintptr(style), 0, 0, uintptr(dpi))
 		} else {

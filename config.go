@@ -11,6 +11,11 @@ type AppConfig struct {
 	Homepage       string `json:"homepage,omitempty"`
 	ListenAddr     string `json:"listen_addr,omitempty"`
 	StartMinimized bool   `json:"start_minimized,omitempty"`
+	FTPEnabled     bool   `json:"ftp_enabled,omitempty"`
+	FTPAddr        string `json:"ftp_addr,omitempty"`
+	FTPAuth        string `json:"ftp_auth,omitempty"`
+	TFTPEnabled    bool   `json:"tftp_enabled,omitempty"`
+	TFTPAddr       string `json:"tftp_addr,omitempty"`
 }
 
 func loadAppConfig(path string) AppConfig {

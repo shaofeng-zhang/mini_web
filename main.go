@@ -33,12 +33,17 @@ type DesktopController struct {
 	ReadOnly          bool
 	AllowDelete       bool
 	StartMinimized    bool
+	FTPAuthEnabled    bool
 	GetRootDir        func() string
 	SetRootDir        func(string) error
 	GetHomepage       func() string
 	SetHomepage       func(string) error
 	GetStartMinimized func() bool
 	SetStartMinimized func(bool) error
+	GetFTPStatus      func() (running bool, addr string, accessURL string)
+	SetFTPEnabled     func(enable bool, addr string) error
+	GetTFTPStatus     func() (running bool, addr string, accessURL string)
+	SetTFTPEnabled    func(enable bool, addr string) error
 	OnQuit            func()
 }
 
@@ -192,6 +197,14 @@ func main() {
 	}
 	defaultHomepage := strings.TrimSpace(cfg.Homepage)
 	defaultTempDir := filepath.Join(baseDir, "uploads_tmp")
+	defaultFTPAddr := ":21"
+	if strings.TrimSpace(cfg.FTPAddr) != "" {
+		defaultFTPAddr = cfg.FTPAddr
+	}
+	defaultTFTPAddr := ":69"
+	if strings.TrimSpace(cfg.TFTPAddr) != "" {
+		defaultTFTPAddr = cfg.TFTPAddr
+	}
 
 	dirFlag := flag.String("dir", defaultDir, "共享数据根目录路径（默认：<软件目录>/www）")
 	addrFlag := flag.String("addr", defaultAddr, "HTTP 监听地址（默认 :8080 监听所有网卡 IP 的 8080 端口）")
@@ -200,8 +213,15 @@ func main() {
 	chunkMBFlag := flag.Int("chunk-mb", 8, "默认上传分片大小 (MB，默认 8，范围 1-64)")
 	ttlFlag := flag.Duration("upload-ttl", 168*time.Hour, "未完成上传临时文件保留时长 (如 168h=7天，0=不自动清理)")
 	readOnlyFlag := flag.Bool("read-only", false, "只读模式（仅允许浏览与断点续传下载）")
-	allowDeleteFlag := flag.Bool("allow-delete", false, "允许通过网页删除文件或空文件夹")
+	allowDeleteFlag := flag.Bool("allow-delete", false, "允许通过网页/FTP 删除文件或空文件夹")
 	authFlag := flag.String("auth", "", "可选 HTTP Basic 认证 (格式: 用户名:密码)")
+	ftpFlag := flag.Bool("ftp", cfg.FTPEnabled, "启用 FTP 文件服务（共享当前数据目录）")
+	ftpAddrFlag := flag.String("ftp-addr", defaultFTPAddr, "FTP 监听地址（默认 :21）")
+	ftpAuthFlag := flag.String("ftp-auth", cfg.FTPAuth, "可选 FTP 登录认证 (格式: 用户名:密码，留空允许匿名登录)")
+	ftpPasvPortsFlag := flag.String("ftp-pasv-ports", "", "可选 FTP 被动模式端口范围 (如 50000-50100，留空自动分配)")
+	ftpPublicIPFlag := flag.String("ftp-public-ip", "", "可选 FTP 被动模式对外宣告 IPv4 地址 (NAT 场景使用)")
+	tftpFlag := flag.Bool("tftp", cfg.TFTPEnabled, "启用 TFTP 文件服务（共享当前数据目录）")
+	tftpAddrFlag := flag.String("tftp-addr", defaultTFTPAddr, "TFTP UDP 监听地址（默认 :69）")
 	noTrayFlag := flag.Bool("no-tray", false, "禁用桌面窗口与系统托盘（纯命令行运行）")
 	minimizedFlag := flag.Bool("minimized", cfg.StartMinimized, "启动时隐藏主界面，直接最小化到系统托盘")
 	autoStartFlag := flag.String("autostart", "", "管理 Windows 开机自启动：on / off / status")
@@ -264,9 +284,16 @@ func main() {
 	}
 
 	dirExplicit := false
+	ftpExplicit := false
+	tftpExplicit := false
 	flag.Visit(func(f *flag.Flag) {
-		if f.Name == "dir" {
+		switch f.Name {
+		case "dir":
 			dirExplicit = true
+		case "ftp":
+			ftpExplicit = true
+		case "tftp":
+			tftpExplicit = true
 		}
 	})
 
@@ -279,6 +306,27 @@ func main() {
 		if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
 			fatalExit("-auth 参数格式错误，请使用 用户名:密码")
 		}
+	}
+
+	if strings.TrimSpace(*ftpAuthFlag) != "" {
+		parts := strings.SplitN(strings.TrimSpace(*ftpAuthFlag), ":", 2)
+		if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+			fatalExit("-ftp-auth 参数格式错误，请使用 用户名:密码")
+		}
+	}
+
+	pasvMinPort, pasvMaxPort, err := parsePortRange(*ftpPasvPortsFlag)
+	if err != nil {
+		fatalExit("-ftp-pasv-ports 参数无效: %v", err)
+	}
+
+	ftpAddrNorm := normalizeListenAddr(*ftpAddrFlag, ":21")
+	if _, _, err := net.SplitHostPort(ftpAddrNorm); err != nil {
+		fatalExit("FTP 监听地址格式无效 (%s)，请使用如 :21 或 0.0.0.0:2121 的格式", *ftpAddrFlag)
+	}
+	tftpAddrNorm := normalizeListenAddr(*tftpAddrFlag, ":69")
+	if _, _, err := net.SplitHostPort(tftpAddrNorm); err != nil {
+		fatalExit("TFTP 监听地址格式无效 (%s)，请使用如 :69 或 0.0.0.0:6969 的格式", *tftpAddrFlag)
 	}
 
 	rootAbs, err := filepath.Abs(*dirFlag)
@@ -355,6 +403,7 @@ func main() {
 	srv := &Server{
 		rootAbs:     rootAbs,
 		indexHTML:   indexHTML,
+		appIcon:     appIconData,
 		tempAbs:     tempAbs,
 		chunkSize:   chunkSize,
 		readOnly:    *readOnlyFlag,
@@ -368,6 +417,22 @@ func main() {
 			log.Printf("加载自定义主页失败，已回退到默认主页: %v", err)
 		}
 	}
+
+	ftpSrv := NewFTPServer(FTPOptions{
+		Auth:        strings.TrimSpace(*ftpAuthFlag),
+		PublicIP:    strings.TrimSpace(*ftpPublicIPFlag),
+		PasvMinPort: pasvMinPort,
+		PasvMaxPort: pasvMaxPort,
+		ReadOnly:    *readOnlyFlag,
+		AllowDelete: *allowDeleteFlag,
+		TempAbs:     tempAbs,
+		GetRootDir:  srv.GetRootAbs,
+	})
+	tftpSrv := NewTFTPServer(TFTPOptions{
+		ReadOnly:   *readOnlyFlag,
+		TempAbs:    tempAbs,
+		GetRootDir: srv.GetRootAbs,
+	})
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", srv.handleRoot)
@@ -401,12 +466,108 @@ func main() {
 	cfg.DataDir = srv.GetRootAbs()
 	cfg.Homepage = srv.GetHomepage()
 	cfg.ListenAddr = *addrFlag
+	cfg.FTPAddr = ftpAddrNorm
+	cfg.FTPAuth = strings.TrimSpace(*ftpAuthFlag)
+	cfg.TFTPAddr = tftpAddrNorm
 
 	persistConfig := func() error {
 		cfgMu.Lock()
 		snapshot := cfg
 		cfgMu.Unlock()
 		return saveAppConfig(configPath, snapshot)
+	}
+
+	setFTPEnabled := func(enable bool, addr string, save bool) error {
+		targetAddr := normalizeListenAddr(addr, ftpAddrNorm)
+		if !enable {
+			ftpSrv.Stop()
+			cfgMu.Lock()
+			cfg.FTPEnabled = false
+			if strings.TrimSpace(addr) != "" {
+				cfg.FTPAddr = targetAddr
+			}
+			cfgMu.Unlock()
+			if save {
+				if err := persistConfig(); err != nil {
+					log.Printf("保存 FTP 配置失败: %v", err)
+				}
+			}
+			log.Printf("[FTP] 服务已停止")
+			return nil
+		}
+
+		// Restart if already running on a different address.
+		if running, curAddr, _ := ftpSrv.Status(); running {
+			if curAddr == targetAddr {
+				return nil
+			}
+			ftpSrv.Stop()
+		}
+		if err := ftpSrv.Start(targetAddr); err != nil {
+			return err
+		}
+		cfgMu.Lock()
+		cfg.FTPEnabled = true
+		cfg.FTPAddr = targetAddr
+		cfgMu.Unlock()
+		if save {
+			if err := persistConfig(); err != nil {
+				log.Printf("保存 FTP 配置失败: %v", err)
+			}
+		}
+		authDesc := "匿名登录"
+		if strings.TrimSpace(*ftpAuthFlag) != "" {
+			authDesc = "账号密码认证"
+		}
+		log.Printf("[FTP] 服务已启动 | 监听: %s | 认证: %s | 访问: %s", targetAddr, authDesc, localSchemeURL("ftp", targetAddr))
+		for _, u := range collectLANSchemeURLs("ftp", targetAddr) {
+			log.Printf("[FTP] 局域网访问地址: %s", u)
+		}
+		return nil
+	}
+
+	setTFTPEnabled := func(enable bool, addr string, save bool) error {
+		targetAddr := normalizeListenAddr(addr, tftpAddrNorm)
+		if !enable {
+			tftpSrv.Stop()
+			cfgMu.Lock()
+			cfg.TFTPEnabled = false
+			if strings.TrimSpace(addr) != "" {
+				cfg.TFTPAddr = targetAddr
+			}
+			cfgMu.Unlock()
+			if save {
+				if err := persistConfig(); err != nil {
+					log.Printf("保存 TFTP 配置失败: %v", err)
+				}
+			}
+			log.Printf("[TFTP] 服务已停止")
+			return nil
+		}
+
+		if running, curAddr, _ := tftpSrv.Status(); running {
+			if curAddr == targetAddr {
+				return nil
+			}
+			tftpSrv.Stop()
+		}
+		if err := tftpSrv.Start(targetAddr); err != nil {
+			return err
+		}
+		cfgMu.Lock()
+		cfg.TFTPEnabled = true
+		cfg.TFTPAddr = targetAddr
+		cfgMu.Unlock()
+		if save {
+			if err := persistConfig(); err != nil {
+				log.Printf("保存 TFTP 配置失败: %v", err)
+			}
+		}
+		log.Printf("[TFTP] 服务已启动 | 监听 UDP: %s | 访问: %s", targetAddr, localSchemeURL("tftp", targetAddr))
+		for _, u := range collectLANSchemeURLs("tftp", targetAddr) {
+			log.Printf("[TFTP] 局域网地址: %s", u)
+		}
+		return nil
 	}
 
 	log.Printf("服务已启动 | 监听: %s | 分片: %d MB", *addrFlag, chunkMB)
@@ -418,6 +579,26 @@ func main() {
 	}
 	printAccessURLs(*addrFlag)
 
+	if *ftpFlag {
+		if err := setFTPEnabled(true, ftpAddrNorm, false); err != nil {
+			if ftpExplicit {
+				_ = ln.Close()
+				fatalExit("启动 FTP 服务失败：%v", err)
+			}
+			log.Printf("[FTP] 自动启动失败（可在主界面修改端口后重新开启）: %v", err)
+		}
+	}
+	if *tftpFlag {
+		if err := setTFTPEnabled(true, tftpAddrNorm, false); err != nil {
+			if tftpExplicit {
+				ftpSrv.Stop()
+				_ = ln.Close()
+				fatalExit("启动 TFTP 服务失败：%v", err)
+			}
+			log.Printf("[TFTP] 自动启动失败（可在主界面修改端口后重新开启）: %v", err)
+		}
+	}
+
 	if !*noTrayFlag {
 		ctrl := &DesktopController{
 			ListenAddr:     *addrFlag,
@@ -428,6 +609,7 @@ func main() {
 			ReadOnly:       *readOnlyFlag,
 			AllowDelete:    *allowDeleteFlag,
 			StartMinimized: *minimizedFlag,
+			FTPAuthEnabled: strings.TrimSpace(*ftpAuthFlag) != "",
 			GetRootDir:     srv.GetRootAbs,
 			SetRootDir: func(newDir string) error {
 				if err := srv.SetRootAbs(newDir); err != nil {
@@ -479,6 +661,44 @@ func main() {
 				}
 				return nil
 			},
+			GetFTPStatus: func() (bool, string, string) {
+				running, curAddr, _ := ftpSrv.Status()
+				if curAddr == "" {
+					cfgMu.Lock()
+					curAddr = cfg.FTPAddr
+					cfgMu.Unlock()
+				}
+				if curAddr == "" {
+					curAddr = ftpAddrNorm
+				}
+				url := localSchemeURL("ftp", curAddr)
+				if lans := collectLANSchemeURLs("ftp", curAddr); len(lans) > 0 {
+					url = lans[0]
+				}
+				return running, curAddr, url
+			},
+			SetFTPEnabled: func(enable bool, addr string) error {
+				return setFTPEnabled(enable, addr, true)
+			},
+			GetTFTPStatus: func() (bool, string, string) {
+				running, curAddr, _ := tftpSrv.Status()
+				if curAddr == "" {
+					cfgMu.Lock()
+					curAddr = cfg.TFTPAddr
+					cfgMu.Unlock()
+				}
+				if curAddr == "" {
+					curAddr = tftpAddrNorm
+				}
+				url := localSchemeURL("tftp", curAddr)
+				if lans := collectLANSchemeURLs("tftp", curAddr); len(lans) > 0 {
+					url = lans[0]
+				}
+				return running, curAddr, url
+			},
+			SetTFTPEnabled: func(enable bool, addr string) error {
+				return setTFTPEnabled(enable, addr, true)
+			},
 			OnQuit: stop,
 		}
 
@@ -499,9 +719,13 @@ func main() {
 
 	select {
 	case err := <-errCh:
+		ftpSrv.Stop()
+		tftpSrv.Stop()
 		fatalExit("服务器运行异常退出: %v", err)
 	case <-ctx.Done():
 		log.Println("正在安全关闭服务器...")
+		ftpSrv.Stop()
+		tftpSrv.Stop()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		if err := httpSrv.Shutdown(shutdownCtx); err != nil {
