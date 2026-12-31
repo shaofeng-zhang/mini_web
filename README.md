@@ -187,17 +187,15 @@ mini_web/
 ├── rsrc_windows_arm64.syso  # 预生成的 Windows arm64 图标与清单资源文件
 ├── web/
 │   └── index.html           # 内嵌零外部依赖 Web 文件管理前端
-├── build.bat                # Windows 一键编译四平台脚本
+├── build.bat                # Windows 一键编译四平台脚本（输出至本地 dist/）
 ├── start.bat                # Windows 快捷启动脚本
+├── .gitignore               # 忽略本地编译产物 dist/ 及运行时文件
 ├── mini_web.exe             # 预编译 Windows x86_64 可执行文件
 ├── win-web-fileserver.exe   # 与 mini_web.exe 同步的兼容启动副本（供 start.bat 使用）
-├── dist/                    # 四平台编译产物输出目录
-│   ├── mini_web_windows_amd64.exe
-│   ├── mini_web_windows_arm64.exe
-│   ├── mini_web_linux_amd64
-│   └── mini_web_linux_arm64
 └── LICENSE                  # MIT 开源协议
 ```
+
+> 正式发布的 Windows（`amd64` / `arm64`）与 Linux（`amd64` / `arm64`）压缩包均提供于仓库的 **GitHub Releases** 页面；本地运行 `build.bat` 会在 `dist/` 目录生成四平台二进制（已加入 `.gitignore`，不再纳入代码库跟踪）。
 
 ---
 

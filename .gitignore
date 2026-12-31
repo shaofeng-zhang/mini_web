@@ -1,0 +1,6 @@
+# Local build outputs & runtime files
+dist/
+server.log
+config.json
+uploads_tmp/
+www/
