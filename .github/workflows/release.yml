@@ -1,0 +1,121 @@
+name: Release mini_web
+
+on:
+  push:
+    tags:
+      - 'mini_web_v*'
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. mini_web_v1.1)'
+        required: true
+        default: 'mini_web_v1.1'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+
+      - name: Run tests and vet
+        run: |
+          go test -v -race ./...
+          go vet ./...
+          GOOS=windows GOARCH=amd64 go vet ./...
+          GOOS=windows GOARCH=arm64 go vet ./...
+
+      - name: Generate Windows icon & Win11 manifest resources (.syso)
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          go run gen_syso.go appicon.ico rsrc_windows_amd64.syso amd64
+          go run gen_syso.go appicon.ico rsrc_windows_arm64.syso arm64
+
+      - name: Build and package formal release archives
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          fi
+          echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
+
+          mkdir -p release_out/win_amd64 release_out/win_arm64 release_out/linux_amd64 release_out/linux_arm64
+
+          GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w -H=windowsgui" -o release_out/win_amd64/mini_web.exe .
+          GOOS=windows GOARCH=arm64 go build -trimpath -ldflags="-s -w -H=windowsgui" -o release_out/win_arm64/mini_web.exe .
+          GOOS=linux   GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o release_out/linux_amd64/mini_web .
+          GOOS=linux   GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o release_out/linux_arm64/mini_web .
+          chmod 755 release_out/linux_amd64/mini_web release_out/linux_arm64/mini_web
+
+          for d in win_amd64 win_arm64 linux_amd64 linux_arm64; do
+            cp README.md LICENSE "release_out/$d/"
+          done
+
+          (cd release_out/win_amd64 && zip -9 -r "../${TAG}_windows_amd64.zip" mini_web.exe README.md LICENSE)
+          (cd release_out/win_arm64 && zip -9 -r "../${TAG}_windows_arm64.zip" mini_web.exe README.md LICENSE)
+          tar -czf "release_out/${TAG}_linux_amd64.tar.gz" -C release_out/linux_amd64 mini_web README.md LICENSE
+          tar -czf "release_out/${TAG}_linux_arm64.tar.gz" -C release_out/linux_arm64 mini_web README.md LICENSE
+
+          cp release_out/win_amd64/mini_web.exe "release_out/${TAG}_windows_amd64.exe"
+
+          (
+            cd release_out
+            sha256sum \
+              "${TAG}_windows_amd64.exe" \
+              "${TAG}_windows_amd64.zip" \
+              "${TAG}_windows_arm64.zip" \
+              "${TAG}_linux_amd64.tar.gz" \
+              "${TAG}_linux_arm64.tar.gz" > SHA256SUMS.txt
+          )
+          ls -lh release_out/${TAG}_* release_out/SHA256SUMS.txt
+          cat release_out/SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cat > release_out/NOTES.tmpl <<'EOF'
+          ## __TAG__ 正式发布
+
+          ### 更新内容
+          - **新增内置 FTP 服务端（纯 Go 标准库，零第三方依赖）**：支持 UTF-8 文件名、`PASV`/`EPSV` 被动模式（可配 `-ftp-pasv-ports` 与 `-ftp-public-ip`）、`PORT`/`EPRT` 主动模式、`LIST`/`NLST`/`MLSD`/`MLST`、`REST` 断点续传、匿名登录或 `-ftp-auth` 认证，共享实时数据目录。
+          - **新增内置 TFTP 服务端（纯 Go 标准库，零第三方依赖）**：实现 RFC 1350 `RRQ`/`WRQ`、`octet`/`netascii`、RFC 2347/2348/2349（`blksize`/`tsize`/`timeout`）选项协商、大文件块号回绕与原子落盘写入。
+          - **Windows 桌面主界面与系统托盘升级**：新增 FTP / TFTP 开关、端口设置、运行状态与一键复制地址，并持久化至 `config.json`。
+          - **全新软件与外壳图标 Logo**：多分辨率 `appicon.ico`（16×16 至 256×256）、Windows `amd64`/`arm64` `.syso` 外壳图标及网页 `/favicon.ico`。
+          - **文档与仓库整理**：重新生成完整 `README.md`，移除仓库中的 `dist/` 编译产物并改为通过 Releases 发布正式包。
+
+          ### 正式包说明
+          | 文件 | 适用平台与说明 |
+          | --- | --- |
+          | `__TAG___windows_amd64.exe` | Windows x86_64 单文件可执行程序（可直接双击运行） |
+          | `__TAG___windows_amd64.zip` | Windows x86_64 正式压缩包（含 `mini_web.exe`、`README.md`、`LICENSE`） |
+          | `__TAG___windows_arm64.zip` | Windows ARM64 (aarch64) 正式压缩包 |
+          | `__TAG___linux_amd64.tar.gz` | Linux x86_64 正式压缩包 |
+          | `__TAG___linux_arm64.tar.gz` | Linux ARM64 (aarch64) 正式压缩包 |
+          | `SHA256SUMS.txt` | 全部正式包 SHA-256 校验值 |
+          EOF
+          sed "s/__TAG__/${RELEASE_TAG}/g" release_out/NOTES.tmpl > release_out/NOTES.md
+
+          gh release create "${RELEASE_TAG}" \
+            --target "${GITHUB_SHA}" \
+            --title "${RELEASE_TAG}" \
+            --notes-file release_out/NOTES.md \
+            --latest \
+            "release_out/${RELEASE_TAG}_windows_amd64.exe" \
+            "release_out/${RELEASE_TAG}_windows_amd64.zip" \
+            "release_out/${RELEASE_TAG}_windows_arm64.zip" \
+            "release_out/${RELEASE_TAG}_linux_amd64.tar.gz" \
+            "release_out/${RELEASE_TAG}_linux_arm64.tar.gz" \
+            "release_out/SHA256SUMS.txt"
